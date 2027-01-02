@@ -11,7 +11,8 @@ DashScope serves image models through three request protocols:
   ``output.choices[].message.content[].image``.
 * **Synchronous multimodal** (``qwen-image-2.0`` and ``z-image``): the same turn
   sent to ``.../services/aigc/multimodal-generation/generation``, which answers
-  with the choices right away.
+  with the choices right away. Token Plan endpoints serve every multimodal
+  model this way.
 
 The first two are asynchronous and share ``GET .../tasks/{task_id}``. Sending a
 model to another protocol's route answers ``400 InvalidParameter: url error``
@@ -23,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -101,9 +103,12 @@ def _is_multimodal(model: str) -> bool:
     return model.strip().lower().startswith((*_MULTIMODAL_MODEL_PREFIXES, *_SYNC_MODEL_PREFIXES))
 
 
-def _is_sync(model: str) -> bool:
-    """Whether ``model`` answers the request itself instead of starting a task."""
-    return model.strip().lower().startswith(_SYNC_MODEL_PREFIXES)
+def _is_sync(config: ImagegenConfig) -> bool:
+    """Whether the request is answered directly instead of starting a task."""
+    if config.model.strip().lower().startswith(_SYNC_MODEL_PREFIXES):
+        return True
+    host = urlsplit(config.base_url).hostname or ""
+    return host.startswith("token-plan.") and _is_multimodal(config.model)
 
 
 class DashScopeImagegenAdapter(JsonImagegenAdapter):
@@ -115,12 +120,12 @@ class DashScopeImagegenAdapter(JsonImagegenAdapter):
         return 1 if model_family(config.model).startswith("z-image") else 4
 
     def url(self, config: ImagegenConfig) -> str:
-        return join_api_path(config.base_url, self._submit_path(config.model))
+        return join_api_path(config.base_url, self._submit_path(config))
 
     def headers(self, config: ImagegenConfig) -> dict[str, str]:
         """Headers for the submit POST — task protocols need the async switch."""
         headers = super().headers(config)
-        return headers if _is_sync(config.model) else {"X-DashScope-Async": "enable", **headers}
+        return headers if _is_sync(config) else {"X-DashScope-Async": "enable", **headers}
 
     def _poll_headers(self, config: ImagegenConfig) -> dict[str, str]:
         """Headers for the poll GET — never carry the async switch.
@@ -138,11 +143,11 @@ class DashScopeImagegenAdapter(JsonImagegenAdapter):
         return self._submit_payload(prompt, config, n=n)
 
     @staticmethod
-    def _submit_path(model: str) -> str:
-        """The submit route for ``model``'s protocol."""
-        if _is_sync(model):
+    def _submit_path(config: ImagegenConfig) -> str:
+        """The submit route for the protocol ``config`` needs."""
+        if _is_sync(config):
             return _SYNC_SUBMIT_PATH
-        return _MULTIMODAL_SUBMIT_PATH if _is_multimodal(model) else _LEGACY_SUBMIT_PATH
+        return _MULTIMODAL_SUBMIT_PATH if _is_multimodal(config.model) else _LEGACY_SUBMIT_PATH
 
     @staticmethod
     def _submit_payload(prompt: str, config: ImagegenConfig, *, n: int) -> dict[str, Any]:
@@ -231,7 +236,7 @@ class DashScopeImagegenAdapter(JsonImagegenAdapter):
     ) -> list[MediaSource]:
         raise_for_dashscope(body, self.action)
         output = body.get("output")
-        if _is_sync(config.model):
+        if _is_sync(config):
             return self._finished(output if isinstance(output, dict) else {})
         task_id = output.get("task_id") if isinstance(output, dict) else None
         if not isinstance(task_id, str) or not task_id:
@@ -243,7 +248,7 @@ class DashScopeImagegenAdapter(JsonImagegenAdapter):
     ) -> dict[str, Any]:
         """The ``output`` of the finished task."""
         poll_url = join_api_path(
-            config.base_url, f"tasks/{task_id}", submit=self._submit_path(config.model)
+            config.base_url, f"tasks/{task_id}", submit=self._submit_path(config)
         )
         action = "DashScope image task status"
         deadline = time.monotonic() + config.poll_timeout

@@ -412,6 +412,40 @@ async def test_dashscope_multimodal_models_use_the_new_route(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["qwen-image-3.5", "qwen-image-3.0"])
+async def test_dashscope_token_plan_answers_without_a_task(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    """The Token Plan endpoint serves the messages protocol synchronously (issue #4339)."""
+    content = [{"image": "https://cdn/plan.png"}]
+    answer = httpx.Response(200, json={"output": {"choices": [{"message": {"content": content}}]}})
+    picture = httpx.Response(200, content=b"PLANDATA", headers={"content-type": "image/png"})
+    captured = _patch_http(monkeypatch, post=answer, get=picture)
+    config = ImagegenConfig(
+        model=model,
+        adapter="dashscope",
+        base_url="https://token-plan.maas.qianwenaiapi.com/api/v1",
+        size="1024x1024",
+    )
+
+    images = await DashScopeImagegenAdapter().generate("a cat", config)
+
+    assert images == [(b"PLANDATA", "image/png")]
+    post = captured["posts"][0]
+    assert post["url"] == (
+        "https://token-plan.maas.qianwenaiapi.com/api/v1"
+        "/services/aigc/multimodal-generation/generation"
+    )
+    assert "X-DashScope-Async" not in post["headers"]
+    assert post["json"] == {
+        "model": model,
+        "input": {"messages": [{"role": "user", "content": [{"text": "a cat"}]}]},
+        "parameters": {"n": 1, "size": "1024*1024"},
+    }
+    assert [call["url"] for call in captured["gets"]] == ["https://cdn/plan.png"]
+
+
+@pytest.mark.asyncio
 async def test_dashscope_multimodal_extracts_every_image_in_the_choice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -537,11 +571,17 @@ def test_dashscope_non_pro_wan27_still_takes_1k_and_2k(configured: str) -> None:
         ("wan2.6-t2i", "services/aigc/image-generation/generation"),
         ("wan2.7-image-2026-09-01", "services/aigc/image-generation/generation"),
         ("qwen-image-3.0-pro", "services/aigc/image-generation/generation"),
+        ("qwen-image-3.5", "services/aigc/image-generation/generation"),
         ("qwen-image-2.1-turbo", "services/aigc/image-generation/generation"),
     ],
 )
 def test_dashscope_routes_models_to_their_protocol(model: str, expected: str) -> None:
-    assert DashScopeImagegenAdapter._submit_path(model) == expected
+    config = ImagegenConfig(
+        model=model,
+        adapter="dashscope",
+        base_url="https://dashscope.aliyuncs.com/api/v1",
+    )
+    assert DashScopeImagegenAdapter._submit_path(config) == expected
 
 
 def test_dashscope_legacy_payload_is_unchanged() -> None:
